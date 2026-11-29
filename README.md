@@ -46,6 +46,13 @@ The assignment required deploying `library/hello-world` - a minimal from-scratch
 
 The Dockerfile uses a multi-stage build: it pulls the `/hello` binary from `library/hello-world:latest` in the first stage, then discards that entire image layer and copies only the binary into a fresh `python:3.12-slim` base. This avoids bloating the final image.
 
+**Production Note:** This wrapper approach is **demo-only** to satisfy the assignment constraint. In a production environment, you would work with the development team to deploy an **actual application** that:
+- Handles graceful shutdown (responds to SIGTERM signal to allow in-flight requests to complete before exiting)
+- Logs output in a structured format (JSON) so Log Analytics can parse and correlate logs properly
+- Implements proper health checks (liveness probe: "is app running?" and readiness probe: "is app ready to serve traffic?")
+
+The infrastructure here (Terraform, CI/CD, monitoring, identity) is **application-agnostic** and ready to support any containerized HTTP application. The Python wrapper is just the placeholder for this demo.
+
 ### Why Managed Identity, Not Stored Keys?
 Storing keys in GitHub (even encrypted) is a liability. Managed identity means Azure AD authenticates the app automatically—no credentials to rotate, revoke, or accidentally leak. OIDC for GitHub Actions follows the same principle: GitHub gets a time-limited token, not a long-lived secret.
 
