@@ -46,15 +46,23 @@ The assignment required deploying `library/hello-world` - a minimal from-scratch
 
 The Dockerfile uses a multi-stage build: it pulls the `/hello` binary from `library/hello-world:latest` in the first stage, then discards that entire image layer and copies only the binary into a fresh `python:3.12-slim` base. This avoids bloating the final image.
 
+**Production Note:** This wrapper approach is **demo-only** to satisfy the assignment constraint. In a production environment, you would work with the development team to deploy an **actual application** that:
+- Handles graceful shutdown (responds to SIGTERM signal to allow in-flight requests to complete before exiting)
+- Logs output in a structured format (JSON) so Log Analytics can parse and correlate logs properly
+- Implements proper health checks (liveness probe: "is app running?" and readiness probe: "is app ready to serve traffic?")
+
+The infrastructure here (Terraform, CI/CD, monitoring, identity) is **application-agnostic** and ready to support any containerized HTTP application. The Python wrapper is just the placeholder for this demo.
+
 ### Why Managed Identity, Not Stored Keys?
 Storing keys in GitHub (even encrypted) is a liability. Managed identity means Azure AD authenticates the app automatically—no credentials to rotate, revoke, or accidentally leak. OIDC for GitHub Actions follows the same principle: GitHub gets a time-limited token, not a long-lived secret.
 
 ### Why Split Resource Groups?
-- `rg-tfstate-prod-uks-001`: Terraform state storage (long lifecycle, rarely changes)
-- `rg-platform-cicd-prod-uks-001`: CI/CD infrastructure (managed identity, ACR, Log Analytics)
-- `rg-helloworld-prod-uks-001`: Application and runtime resources (updated frequently)
+- `rg-tfstate-prod-uks-001`: Terraform state storage and GitHub Actions deployer identity (bootstrap)
+- `rg-helloworld-prod-uks-001`: Container App, ACR, App Insights, Log Analytics, and runtime identity (workload)
 
-This separation reduces blast radius—if something goes wrong with the app, it doesn't touch the state storage or CI/CD infrastructure. Different teams could own these independently.
+This separation reduces blast radius—if something goes wrong with the workload, it doesn't touch the state storage or bootstrap infrastructure.
+
+**Production would add a third RG** (`rg-platform-cicd-prod-uks-001`) for CI/CD infrastructure and self-hosted runners, keeping them isolated from both state and application.
 
 ### Why Infracost in CI/CD?
 Infrastructure changes should show their cost impact before they're deployed. If someone accidentally changes `max_replicas` from 5 to 20, Infracost posts "$54/month cost increase" in the PR. Catch expensive mistakes early.
@@ -144,63 +152,9 @@ The difference: **Demo** prioritizes simplicity and cost. **Production** priorit
 - GitHub CLI (`gh`)
 - An Azure subscription with Owner/Contributor permissions
 
-### 1. Set Up OIDC Federated Credentials
+### 1. Deploy Bootstrap Infrastructure
 
-GitHub Actions authenticates to Azure via OIDC (no stored credentials).
-
-```bash
-REPO_OWNER="CipLabs"
-REPO_NAME="azure-platform-demo"
-REPO_ID="762649821"  # Get this from: gh repo view --json databaseId
-SUBSCRIPTION_ID="$(az account show --query id -o tsv)"
-TENANT_ID="$(az account show --query tenantId -o tsv)"
-
-az identity federated-credential create \
-  --name github-oidc \
-  --identity-name id-ghrunner-prod-uks-001 \
-  --resource-group rg-platform-cicd-prod-uks-001 \
-  --issuer "https://token.actions.githubusercontent.com" \
-  --subject "repo:$REPO_OWNER/$REPO_NAME@$REPO_ID:environment:production" \
-  --audiences "api://AzureADTokenExchange"
-```
-
-### 2. Add GitHub Secrets and Variables
-
-Go to repo Settings → Secrets and variables → Actions.
-
-**Secrets:**
-```
-SNYK_TOKEN              (from Snyk account)
-INFRACOST_API_KEY       (from Infracost dashboard)
-```
-
-**Variables:**
-```
-AZURE_CLIENT_ID         (from bootstrap outputs)
-AZURE_TENANT_ID         (from bootstrap outputs)
-AZURE_SUBSCRIPTION_ID   (your subscription ID)
-ACR_NAME                (from bootstrap outputs)
-TFSTATE_RESOURCE_GROUP  rg-tfstate-prod-uks-001
-TFSTATE_STORAGE_ACCOUNT (from bootstrap outputs)
-```
-
-### 3. Create Local Variables File for Workload
-
-For local development, create a `.tfvars` file with your subscription and registry details. You'll need this before deploying the workload:
-
-```bash
-mkdir -p terraform/workloads/helloworld/envs
-
-cat > terraform/workloads/helloworld/envs/prod.tfvars <<EOF
-subscription_id           = "$(az account show --query id -o tsv)"
-container_registry_name   = "acrplaceholder"  # Replace after bootstrap completes
-image_tag                 = "latest"
-EOF
-```
-
-After you deploy bootstrap (step 5), update `container_registry_name` with the actual ACR name from bootstrap outputs. This file is in `.gitignore`—it's only for local testing. GitHub Actions provides these values via `-var` flags instead (from GitHub Variables).
-
-### 4. Deploy Bootstrap Infrastructure
+Bootstrap creates the state storage, container registry, and GitHub Actions deployer identity:
 
 ```bash
 cd terraform/bootstrap
@@ -208,17 +162,19 @@ terraform init
 terraform plan -out=tfplan
 terraform apply tfplan
 
-# Save outputs for step 2
+# Save outputs for later steps
 terraform output -json > outputs.json
 ```
 
 This creates:
-- Storage account with Terraform state
-- ACR (container registry)
-- Managed identities for the app and CI/CD
-- Application Insights and Log Analytics workspace
+- `rg-tfstate-prod-uks-001`: Terraform state storage with OIDC-authenticated access
+- GitHub Actions deployer identity (`id-ghactionsdeploy-prod-uks-001`) with Contributor role
+- Container Registry (`acrhelloworld*` with random suffix)
+- Federated identity credential for OIDC authentication
 
-### 5. Configure Remote State
+**Note:** The federated credential is created automatically during bootstrap with the subject format: `repo:{owner}@{org_id}/{repo}@{repo_id}:environment:{env}`. This is set in `terraform/bootstrap/variables.tf`.
+
+### 2. Configure Remote State (Bootstrap)
 
 After bootstrap, migrate Terraform state to the remote backend:
 
@@ -240,17 +196,47 @@ EOF
 terraform init -backend-config=backend.conf -upgrade
 ```
 
-### 6. Update Workload Variables
+### 3. Add GitHub Secrets and Variables
 
-Now that bootstrap is complete, update the tfvars file with the actual ACR name:
+Go to repo Settings → Secrets and variables → Actions.
 
-```bash
-ACR_NAME=$(cd terraform/bootstrap && terraform output -raw helloworld_acr_name)
-
-sed -i "s/acrplaceholder/$ACR_NAME/" terraform/workloads/helloworld/envs/prod.tfvars
+**Secrets:**
+```
+SNYK_TOKEN              (from Snyk account)
+INFRACOST_API_KEY       (from Infracost dashboard)
 ```
 
-### 7. Push to GitHub and Trigger CI/CD
+**Variables:**
+```
+AZURE_CLIENT_ID         (from bootstrap outputs: github_deployer_client_id)
+AZURE_TENANT_ID         (from bootstrap outputs: tenant_id)
+AZURE_SUBSCRIPTION_ID   (your subscription ID)
+ACR_NAME                (from bootstrap outputs: helloworld_acr_name)
+TFSTATE_RESOURCE_GROUP  rg-tfstate-prod-uks-001
+TFSTATE_STORAGE_ACCOUNT (from bootstrap outputs: tfstate_storage_account)
+ALERT_EMAIL             (your email for notifications)
+```
+
+### 4. Create Local Variables File for Workload
+
+For local development, create a `.tfvars` file with your subscription and registry details:
+
+```bash
+mkdir -p terraform/workloads/helloworld/envs
+
+ACR_NAME=$(cd terraform/bootstrap && terraform output -raw helloworld_acr_name)
+
+cat > terraform/workloads/helloworld/envs/prod.tfvars <<EOF
+subscription_id           = "$(az account show --query id -o tsv)"
+container_registry_name   = "$ACR_NAME"
+image_tag                 = "latest"
+alert_email               = "<your-email@example.com>"
+EOF
+```
+
+This file is in `.gitignore`—it's only for local testing. GitHub Actions provides these values via `-var` flags instead (from GitHub Variables).
+
+### 5. Push to GitHub and Trigger CI/CD
 
 After bootstrap and local variable setup, push your code to trigger the CI/CD pipeline:
 
@@ -285,9 +271,7 @@ gh run list --workflow=cd-deploy.yml --limit 1 --watch
 open "https://github.com/CipLabs/azure-platform-demo/actions"
 ```
 
-**Note:** The `.tfvars` file you created is in `.gitignore` and won't be committed. CI/CD uses GitHub Variables instead (via `-var` flags), which is the production-safe approach.
-
-### 8. Test the Deployment
+### 6. Test the Deployment
 
 ```bash
 # Get the Container App URL

@@ -35,3 +35,10 @@ variable "image_tag" {
     error_message = "image_tag must be a valid OCI image tag of up to 128 characters."
   }
 }
+
+variable "alert_email" {
+  description = "Email address for receiving alert notifications."
+  type        = string
+  default     = ""
+}
+

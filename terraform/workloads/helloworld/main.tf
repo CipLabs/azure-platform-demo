@@ -151,7 +151,7 @@ resource "azurerm_monitor_action_group" "helloworld_alerts" {
 
   email_receiver {
     name          = "admin-email"
-    email_address = "chris.cipriano@outlook.com"
+    email_address = var.alert_email
   }
 }
 
